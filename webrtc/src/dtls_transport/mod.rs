@@ -9,6 +9,7 @@ use bytes::Bytes;
 use dtls::config::ClientAuthType;
 use dtls::conn::DTLSConn;
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+use util::KeyingMaterialExporter;
 use dtls_role::*;
 use interceptor::stream_info::StreamInfo;
 use interceptor::{Interceptor, RTCPReader, RTPReader};
@@ -110,6 +111,38 @@ impl RTCDtlsTransport {
     pub(crate) async fn conn(&self) -> Option<Arc<DTLSConn>> {
         let conn = self.conn.lock().await;
         conn.clone()
+    }
+
+    /// RFC 5705 keying-material exporter. Returns `length` bytes derived
+    /// from the live DTLS session's master secret using `label` as
+    /// the exporter label.
+    ///
+    /// NOTE: The underlying `webrtc-dtls` implementation currently
+    /// rejects a non-empty `context` parameter (see
+    /// `dtls/src/state.rs` — it returns `ContextUnsupported`), so this
+    /// passthrough does not expose one. Callers that need to bind
+    /// additional context bytes should fold them into an HKDF `info`
+    /// or `salt` argument at a higher layer.
+    ///
+    /// Errors if the DTLS handshake has not yet completed (no live
+    /// `DTLSConn`) or if the underlying exporter rejects the label.
+    pub async fn export_keying_material(
+        &self,
+        label: &str,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        let conn = {
+            let guard = self.conn.lock().await;
+            guard.clone()
+        };
+        let conn = conn.ok_or_else(|| {
+            Error::new("RTCDtlsTransport has no live DTLS connection".to_string())
+        })?;
+        let state = conn.connection_state().await;
+        state
+            .export_keying_material(label, &[], length)
+            .await
+            .map_err(|e| Error::new(format!("RFC 5705 exporter failed: {e}")))
     }
 
     /// returns the currently-configured ICETransport or None
